@@ -71,7 +71,7 @@ services:
   # Frontend React (Servidor interno)
   # ---------------------------------------------------------------------------
   frontend:
-    build: ../../front/Frontend
+    build: ../Frontend
     container_name: bookworm_frontend
     expose:
       - "5173"  # Solo exponer dentro de Docker
@@ -173,7 +173,8 @@ services:
       - back-users
       - back-reviews
       - back-recommendations
-      - back-scraping
+      - back-scraping-1
+      - back-scraping-2
     healthcheck:
       test: ["CMD-SHELL", "curl -f http://localhost:4000/graphql || exit 1"]
       interval: 5s
@@ -201,7 +202,8 @@ services:
       - back-users
       - back-reviews
       - back-recommendations
-      - back-scraping
+      - back-scraping-1
+      - back-scraping-2
     healthcheck:
       test: ["CMD-SHELL", "curl -f http://localhost:4000/graphql || exit 1"]
       interval: 5s
@@ -229,7 +231,8 @@ services:
       - back-users
       - back-reviews
       - back-recommendations
-      - back-scraping
+      - back-scraping-1
+      - back-scraping-2
     healthcheck:
       test: ["CMD-SHELL", "curl -f http://localhost:4000/graphql || exit 1"]
       interval: 5s
@@ -257,7 +260,8 @@ services:
       - back-users
       - back-reviews
       - back-recommendations
-      - back-scraping
+      - back-scraping-1
+      - back-scraping-2
     healthcheck:
       test: ["CMD-SHELL", "curl -f http://localhost:4000/graphql || exit 1"]
       interval: 5s
@@ -275,7 +279,7 @@ services:
   # Back-users (Django + PostgreSQL)
   # ---------------------------------------------------------------------------
   back-users:
-    build: ../../backend/Back-users
+    build: ../Back-users
     container_name: bookworm_users
     expose:
       - "8001"  # Solo accesible dentro de Docker (no al host)
@@ -292,7 +296,7 @@ services:
       SERVICE_NAME: back-users
       SERVICE_PORT: 8001
     volumes:
-      - ../../backend/Back-users:/app
+      - ../Back-users:/app
     networks:
       - backend_network
       - data_network     # Accede a PostgreSQL local
@@ -314,7 +318,7 @@ services:
   # Back-reviews (FastAPI + MongoDB)
   # ---------------------------------------------------------------------------
   back-reviews:
-    build: ../../backend/Back-reviews
+    build: ../Back-reviews
     container_name: bookworm_reviews
     
     expose:
@@ -332,7 +336,7 @@ services:
       SERVICE_NAME: back-reviews
       SERVICE_PORT: 8000
     volumes:
-      - ../../backend/Back-reviews:/app
+      - ../Back-reviews:/app
     networks:
       - backend_network
       - data_network
@@ -352,7 +356,7 @@ services:
   # Back-recommendations (FastAPI + Neo4j Aura)
   # ---------------------------------------------------------------------------
   back-recommendations:
-    build: ../../backend/Back-recommendations
+    build: ../Back-recommendations
     container_name: bookworm_recommendations
     expose:
       - "8002"
@@ -366,7 +370,7 @@ services:
       SERVICE_NAME: back-recommendations
       SERVICE_PORT: 8002
     volumes:
-      - ../../backend/Back-recommendations:/app
+      - ../Back-recommendations:/app
     networks:
       - backend_network  # Solo backend (BD en la nube, no necesita data_network)
     command: >
@@ -377,11 +381,13 @@ services:
       "
   
   # ---------------------------------------------------------------------------
-  # Back-Web_Scraping (Go + MySQL + Kafka)
+  # Back-Web_Scraping (Go + MySQL + Kafka) - HOT SPARE CONFIGURATION
   # ---------------------------------------------------------------------------
-  back-scraping:
-    build: ../../backend/Back-Web_Scraping
-    container_name: bookworm_scraping
+  # Instancia 1 (Primary) - Recibe ~50% del tráfico
+  # ---------------------------------------------------------------------------
+  back-scraping-1:
+    build: ../Back-Web_Scraping
+    container_name: bookworm_scraping_1
     expose:
       - "8080"
     environment:
@@ -395,10 +401,11 @@ services:
       CONSUL_HOST: consul
       CONSUL_PORT: 8500
       SERVICE_NAME: back-scraping
+      SERVICE_ID: back-scraping-1
       SERVICE_PORT: 8080
     networks:
       - backend_network
-      - data_network     # Accede a MySQL y Kafka
+      - data_network
     depends_on:
       mysql:
         condition: service_healthy
@@ -407,11 +414,82 @@ services:
       consul:
         condition: service_healthy
     restart: on-failure
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:8080/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     command: >
       sh -c "
         sleep 5 &&
-        curl --request PUT --data '{\"ID\": \"back-scraping\", \"Name\": \"back-scraping\", \"Address\": \"bookworm_scraping\", \"Port\": 8080}' http://$${CONSUL_HOST}:$${CONSUL_PORT}/v1/agent/service/register &&
-        ./back-scraping-binary
+        curl --request PUT --data '{
+          \"ID\": \"back-scraping-1\",
+          \"Name\": \"back-scraping\",
+          \"Address\": \"bookworm_scraping_1\",
+          \"Port\": 8080,
+          \"Check\": {
+            \"HTTP\": \"http://bookworm_scraping_1:8080/health\",
+            \"Interval\": \"10s\",
+            \"Timeout\": \"5s\"
+          }
+        }' http://$${CONSUL_HOST}:$${CONSUL_PORT}/v1/agent/service/register &&
+        ./book-scraper
+      "
+
+  # ---------------------------------------------------------------------------
+  # Instancia 2 (Hot Spare) - Recibe ~50% del tráfico
+  # ---------------------------------------------------------------------------
+  back-scraping-2:
+    build: ../Back-Web_Scraping
+    container_name: bookworm_scraping_2
+    expose:
+      - "8080"
+    environment:
+      DB_HOST: mysql
+      DB_PORT: 3306
+      DB_USER: root
+      DB_PASSWORD: rootpassword
+      DB_NAME: book_prices
+      KAFKA_BROKER: kafka:9092
+      KAFKA_TOPIC: recommendation-scrapping
+      CONSUL_HOST: consul
+      CONSUL_PORT: 8500
+      SERVICE_NAME: back-scraping
+      SERVICE_ID: back-scraping-2
+      SERVICE_PORT: 8080
+    networks:
+      - backend_network
+      - data_network
+    depends_on:
+      mysql:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      consul:
+        condition: service_healthy
+    restart: on-failure
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:8080/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    command: >
+      sh -c "
+        sleep 5 &&
+        curl --request PUT --data '{
+          \"ID\": \"back-scraping-2\",
+          \"Name\": \"back-scraping\",
+          \"Address\": \"bookworm_scraping_2\",
+          \"Port\": 8080,
+          \"Check\": {
+            \"HTTP\": \"http://bookworm_scraping_2:8080/health\",
+            \"Interval\": \"10s\",
+            \"Timeout\": \"5s\"
+          }
+        }' http://$${CONSUL_HOST}:$${CONSUL_PORT}/v1/agent/service/register &&
+        ./book-scraper
       "
   
   # ===========================================================================
@@ -444,10 +522,10 @@ services:
       - data_network
     healthcheck:
       test: ["CMD-SHELL", "kafka-broker-api-versions --bootstrap-server localhost:9092 || exit 1"]
-      interval: 100s
-      timeout: 5s
-      retries: 2
-      start_period: 5s
+      interval: 10s
+      timeout: 10s
+      retries: 5
+      start_period: 40s
   
   # ---------------------------------------------------------------------------
   # PostgreSQL (Base de datos de usuarios) - LOCAL
@@ -482,11 +560,11 @@ services:
     networks:
       - data_network
     healthcheck:
-      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
-      interval: 100s
-      timeout: 5s
-      retries: 2
-      start_period: 5s
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 10s
+      retries: 5
+      start_period: 40s
   
   # ---------------------------------------------------------------------------
   # MySQL (Base de datos de precios de scraping) - LOCAL
@@ -499,7 +577,7 @@ services:
       MYSQL_DATABASE: book_prices
     volumes:
       - mysql_data:/var/lib/mysql
-      - ../../backend/Back-Web_Scraping/scripts:/docker-entrypoint-initdb.d
+      - ../Back-Web_Scraping/scripts:/docker-entrypoint-initdb.d
     networks:
       - data_network
     depends_on:
